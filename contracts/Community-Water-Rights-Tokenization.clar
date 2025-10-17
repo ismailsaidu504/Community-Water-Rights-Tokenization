@@ -196,3 +196,75 @@
         (ok true)
     )
 )
+
+
+(define-constant ERR-NO-CONSERVATION (err u108))
+
+(define-map conservation-credits principal uint)
+
+(define-data-var conservation-multiplier uint u10)
+
+(define-read-only (get-conservation-score (user principal))
+    (default-to u0 (map-get? conservation-credits user))
+)
+
+(define-read-only (calculate-conservation-rate (user principal))
+    (let (
+        (member-data (unwrap! (map-get? community-members user) (ok u0)))
+        (allocation (get allocation member-data))
+        (used (get used member-data))
+    )
+        (if (is-eq allocation u0)
+            (ok u0)
+            (ok (/ (* (- allocation used) u100) allocation))
+        )
+    )
+)
+
+(define-public (claim-conservation-reward)
+    (let (
+        (member-data (unwrap! (map-get? community-members tx-sender) ERR-NOT-REGISTERED))
+        (allocation (get allocation member-data))
+        (used (get used member-data))
+        (conserved (- allocation used))
+        (current-credits (default-to u0 (map-get? conservation-credits tx-sender)))
+        (reward-points (/ (* conserved (var-get conservation-multiplier)) u100))
+    )
+        (asserts! (is-registered tx-sender) ERR-NOT-REGISTERED)
+        (asserts! (> conserved u0) ERR-NO-CONSERVATION)
+        (map-set conservation-credits tx-sender (+ current-credits reward-points))
+        (map-set community-members tx-sender (merge member-data {
+            used: u0,
+            last-allocation: stacks-block-height
+        }))
+        (ok reward-points)
+    )
+)
+
+(define-public (claim-priority-allocation (season uint) (amount uint))
+    (let (
+        (season-data (unwrap! (map-get? seasonal-allocations season) ERR-NOT-REGISTERED))
+        (member-data (unwrap! (map-get? community-members tx-sender) ERR-NOT-REGISTERED))
+        (credits (get-conservation-score tx-sender))
+        (bonus-amount (/ (* amount credits) u1000))
+        (total-claim (+ amount bonus-amount))
+    )
+        (asserts! (is-registered tx-sender) ERR-NOT-REGISTERED)
+        (asserts! (get active season-data) ERR-ALLOCATION-EXPIRED)
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        (asserts! (<= (+ (get distributed season-data) total-claim) (get total season-data)) ERR-EXCEEDS-ALLOCATION)
+        (map-set seasonal-allocations season (merge season-data {
+            distributed: (+ (get distributed season-data) total-claim)
+        }))
+        (ft-mint? water-rights total-claim tx-sender)
+    )
+)
+
+(define-public (set-conservation-multiplier (new-multiplier uint))
+    (begin
+        (asserts! (is-owner) ERR-OWNER-ONLY)
+        (asserts! (> new-multiplier u0) ERR-INVALID-AMOUNT)
+        (var-set conservation-multiplier new-multiplier)
+        (ok true)
+    )
+)
