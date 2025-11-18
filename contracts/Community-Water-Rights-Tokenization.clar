@@ -8,6 +8,13 @@
 (define-constant ERR-ALLOCATION-EXPIRED (err u106))
 (define-constant ERR-EXCEEDS-ALLOCATION (err u107))
 
+(define-constant ERR-ESCROW-NOT-FOUND (err u109))
+(define-constant ERR-ESCROW-EXPIRED (err u110))
+(define-constant ERR-NOT-ESCROW-PARTY (err u111))
+(define-constant ERR-ESCROW-ALREADY-RESOLVED (err u112))
+
+(define-data-var escrow-timeout uint u1008)
+
 (define-fungible-token water-rights)
 
 (define-data-var contract-owner principal CONTRACT-OWNER)
@@ -265,6 +272,100 @@
         (asserts! (is-owner) ERR-OWNER-ONLY)
         (asserts! (> new-multiplier u0) ERR-INVALID-AMOUNT)
         (var-set conservation-multiplier new-multiplier)
+        (ok true)
+    )
+)
+
+(define-map water-escrows
+    uint
+    {
+        seller: principal,
+        buyer: principal,
+        amount: uint,
+        created-at: uint,
+        status: (string-ascii 20),
+        quality-notes: (string-ascii 100)
+    }
+)
+
+(define-data-var next-escrow-id uint u1)
+
+(define-read-only (get-escrow-info (escrow-id uint))
+    (map-get? water-escrows escrow-id)
+)
+
+(define-read-only (get-escrow-timeout)
+    (var-get escrow-timeout)
+)
+
+(define-public (create-escrow-transfer (buyer principal) (amount uint) (quality-notes (string-ascii 100)))
+    (let ((escrow-id (var-get next-escrow-id)))
+        (asserts! (is-registered tx-sender) ERR-NOT-REGISTERED)
+        (asserts! (is-registered buyer) ERR-NOT-REGISTERED)
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        (asserts! (>= (ft-get-balance water-rights tx-sender) amount) ERR-INSUFFICIENT-BALANCE)
+        (try! (ft-transfer? water-rights amount tx-sender (as-contract tx-sender)))
+        (map-set water-escrows escrow-id {
+            seller: tx-sender,
+            buyer: buyer,
+            amount: amount,
+            created-at: stacks-block-height,
+            status: "pending",
+            quality-notes: quality-notes
+        })
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
+(define-public (confirm-escrow (escrow-id uint))
+    (let ((escrow (unwrap! (map-get? water-escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get buyer escrow)) ERR-NOT-ESCROW-PARTY)
+        (asserts! (is-eq (get status escrow) "pending") ERR-ESCROW-ALREADY-RESOLVED)
+        (try! (as-contract (ft-transfer? water-rights (get amount escrow) tx-sender (get buyer escrow))))
+        (map-set water-escrows escrow-id (merge escrow {status: "confirmed"}))
+        (ok true)
+    )
+)
+
+(define-public (dispute-escrow (escrow-id uint) (reason (string-ascii 100)))
+    (let ((escrow (unwrap! (map-get? water-escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get buyer escrow)) ERR-NOT-ESCROW-PARTY)
+        (asserts! (is-eq (get status escrow) "pending") ERR-ESCROW-ALREADY-RESOLVED)
+        (map-set water-escrows escrow-id (merge escrow {status: "disputed", quality-notes: reason}))
+        (ok true)
+    )
+)
+
+(define-public (resolve-dispute (escrow-id uint) (release-to-buyer bool))
+    (let ((escrow (unwrap! (map-get? water-escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
+        (asserts! (is-owner) ERR-OWNER-ONLY)
+        (asserts! (is-eq (get status escrow) "disputed") ERR-ESCROW-ALREADY-RESOLVED)
+        (if release-to-buyer
+            (try! (as-contract (ft-transfer? water-rights (get amount escrow) tx-sender (get buyer escrow))))
+            (try! (as-contract (ft-transfer? water-rights (get amount escrow) tx-sender (get seller escrow))))
+        )
+        (map-set water-escrows escrow-id (merge escrow {status: "resolved"}))
+        (ok true)
+    )
+)
+
+(define-public (claim-expired-escrow (escrow-id uint))
+    (let ((escrow (unwrap! (map-get? water-escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get seller escrow)) ERR-NOT-ESCROW-PARTY)
+        (asserts! (is-eq (get status escrow) "pending") ERR-ESCROW-ALREADY-RESOLVED)
+        (asserts! (>= (- stacks-block-height (get created-at escrow)) (var-get escrow-timeout)) ERR-ESCROW-EXPIRED)
+        (try! (as-contract (ft-transfer? water-rights (get amount escrow) tx-sender (get seller escrow))))
+        (map-set water-escrows escrow-id (merge escrow {status: "expired"}))
+        (ok true)
+    )
+)
+
+(define-public (set-escrow-timeout (new-timeout uint))
+    (begin
+        (asserts! (is-owner) ERR-OWNER-ONLY)
+        (asserts! (> new-timeout u0) ERR-INVALID-AMOUNT)
+        (var-set escrow-timeout new-timeout)
         (ok true)
     )
 )
